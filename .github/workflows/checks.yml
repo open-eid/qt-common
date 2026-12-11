@@ -10,6 +10,6 @@ permissions:
   contents: read
 jobs:
   checks:
-    uses: open-eid/.github/.github/workflows/checks.yml@9a79743c8863d5acdf6bdcd68c8f7e38c30b4991 # master
+    uses: open-eid/.github/.github/workflows/checks.yml@fcc10a5288079edae6cf554759e675a8bf66d5d6 # master
     with:
       exclude: '^translations/.*\.ts$'

@@ -16,6 +16,8 @@ class Common
 public:
 	static QString applicationOs();
 	static QStringList drivers();
+	/// Returns nullptr when a running instance took the arguments, otherwise a lock file that is
+	/// not locked when this process has to run on its own and must not start the local server.
 	static std::unique_ptr<QLockFile> acquireInstanceLock(const QStringList &args);
 	static bool startLocalServer(QObject *parent, std::function<void (const QStringList&)> f);
 };
