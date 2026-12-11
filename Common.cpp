@@ -13,7 +13,6 @@
 #include <QtCore/QOperatingSystemVersion>
 #include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
-#include <QtCore/QThread>
 #include <QtCore/QTimer>
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
@@ -126,9 +125,9 @@ static QString instanceName()
 #ifdef Q_OS_WIN
 	DWORD sessionId = 0;
 	ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
-	name += QLatin1Char('-') + QString::number(sessionId, 16);
+	name += u'-' + QString::number(sessionId, 16);
 #else
-	name += QLatin1Char('-') + QString::number(uint(::getuid()), 16);
+	name += u'-' + QString::number(uint(::getuid()), 16);
 #endif
 	return name;
 }
@@ -138,21 +137,28 @@ static QString tempDir()
 #ifdef Q_OS_WIN
 	return QDir::tempPath();
 #else
-	QString path = QDir::tempPath() + QLatin1Char('/') + QString::number(uint(::getuid()));
+	QString path = QDir::tempPath() + u'/' + QString::number(uint(::getuid()));
 	QFileInfo info(path);
 	if(info.exists())
-		return !info.isSymLink() && info.isDir() && info.ownerId() == uint(::getuid()) ? path : QDir::tempPath();
+		return !info.isSymLink() && info.isDir() && info.ownerId() == uint(::getuid()) ? path : QString();
 	return QDir().mkdir(path) && QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner) ?
-		path : QDir::tempPath();
+		path : QString();
 #endif
 }
 
 static QString runtimePath(const QString &fileName)
 {
-	QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+	QString runtimeDir;
+#ifndef Q_OS_WIN
+	// Qt maps RuntimeLocation to the home folder on Windows
+	runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+#endif
 	if(runtimeDir.isEmpty())
 		runtimeDir = tempDir();
-	return runtimeDir + QLatin1Char('/') + fileName;
+	// In a shared folder another user could take over the lock file and the socket
+	if(runtimeDir.isEmpty())
+		return {};
+	return runtimeDir + u'/' + fileName;
 }
 
 static QString serverName()
@@ -166,28 +172,33 @@ static QString serverName()
 
 std::unique_ptr<QLockFile> Common::acquireInstanceLock(const QStringList &args)
 {
-	auto lockFile = std::make_unique<QLockFile>(runtimePath(instanceName() + QStringLiteral("-lockfile")));
-	if(lockFile->tryLock(500))
+	const QString lockPath = runtimePath(instanceName() + QStringLiteral("-lockfile"));
+	auto lockFile = std::make_unique<QLockFile>(lockPath);
+	// Without a private folder run as a separate instance
+	if(lockPath.isEmpty() || lockFile->tryLock())
 		return lockFile;
 
 	QLocalSocket socket;
-	int timeout = 5000;
+	constexpr int timeout = 5000;
 	for(int i = 0; i < 2; i++) {
 		socket.connectToServer(serverName(), QIODevice::ReadWrite);
 		if(socket.waitForConnected(timeout/2))
 			break;
+		// The running instance may still be starting or already exiting
+		if(lockFile->tryLock(500))
+			return lockFile;
 		if(i)
 		{
 			qWarning() << "Failed to connect to running instance:" << socket.errorString();
-			return {};
+			return lockFile;
 		}
-		QThread::msleep(250);
 	}
 	QDataStream ds(&socket);
 	ds << args;
-	if(!socket.waitForBytesWritten(timeout) || !socket.waitForReadyRead(timeout) || socket.read(3) != "ack")
-		qWarning() << "Running instance did not acknowledge activation message";
-	return {};
+	if(socket.waitForBytesWritten(timeout) && socket.waitForReadyRead(timeout) && socket.read(3) == "ack")
+		return {};
+	qWarning() << "Running instance did not acknowledge activation message";
+	return lockFile;
 }
 
 bool Common::startLocalServer(QObject *parent, std::function<void (const QStringList&)> f)
@@ -197,7 +208,7 @@ bool Common::startLocalServer(QObject *parent, std::function<void (const QString
 	QObject::connect(server, &QLocalServer::newConnection, parent, [server, parent, f = std::move(f)] {
 		while(QLocalSocket *socket = server->nextPendingConnection())
 		{
-			constexpr qint64 maxFrameSize = 64 * 1024;
+			constexpr qint64 maxFrameSize = 1024 * 1024;
 			QObject::connect(socket, &QLocalSocket::disconnected, socket, &QLocalSocket::deleteLater);
 
 			auto *timeout = new QTimer(socket);
@@ -213,19 +224,34 @@ bool Common::startLocalServer(QObject *parent, std::function<void (const QString
 				}
 				QDataStream ds(socket);
 				ds.startTransaction();
+				// QDataStream reserves a QStringList for the received count before reading it
+				quint32 count = 0;
+				ds >> count;
+				if(count > maxFrameSize / sizeof(quint32))
+				{
+					socket->abort();
+					return;
+				}
 				QStringList args;
-				ds >> args;
+				for(quint32 i = 0; i < count && ds.status() == QDataStream::Ok; ++i)
+				{
+					QString arg;
+					ds >> arg;
+					args.append(std::move(arg));
+				}
 				if(!ds.commitTransaction())
 					return;
+				// One message per connection
+				QObject::disconnect(socket, &QLocalSocket::readyRead, nullptr, nullptr);
 				socket->write("ack", 3);
-				socket->waitForBytesWritten(1000);
-				socket->waitForDisconnected(1000);
-				socket->deleteLater();
+				socket->disconnectFromServer();
 				f(args);
 			});
 		}
 	});
 	const QString name = serverName();
+	if(name.isEmpty())
+		return false;
 	if(server->listen(name))
 		return true;
 #ifndef Q_OS_WIN
@@ -234,7 +260,7 @@ bool Common::startLocalServer(QObject *parent, std::function<void (const QString
 		QFileInfo info(name);
 		if(info.isSymLink() || !info.exists() || info.ownerId() != uint(::getuid()))
 			return false;
-		QFile::remove(name);
+		QLocalServer::removeServer(name);
 		return server->listen(name);
 	}
 #endif
