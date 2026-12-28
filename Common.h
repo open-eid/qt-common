@@ -10,6 +10,9 @@
 #include <memory>
 
 class QLockFile;
+class QNetworkAccessManager;
+class QNetworkReply;
+class QNetworkRequest;
 
 class Common
 {
@@ -20,4 +23,5 @@ public:
 	/// not locked when this process has to run on its own and must not start the local server.
 	static std::unique_ptr<QLockFile> acquireInstanceLock(const QStringList &args);
 	static bool startLocalServer(QObject *parent, std::function<void (const QStringList&)> f);
+	static QNetworkReply *limitedGet(QNetworkAccessManager *manager, const QNetworkRequest &request, qint64 maxSize);
 };

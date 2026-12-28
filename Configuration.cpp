@@ -96,21 +96,7 @@ void Configuration::Private::initCache(bool clear)
 
 QNetworkReply *Configuration::Private::limitedGet(const QNetworkRequest &req)
 {
-	auto *reply = net->get(req);
-	reply->setReadBufferSize(MAX_REPLY_SIZE + 1);
-	QObject::connect(reply, &QNetworkReply::metaDataChanged, reply, [reply] {
-		if(reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() > MAX_REPLY_SIZE)
-			reply->abort();
-	});
-	QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply] {
-		if(reply->bytesAvailable() > MAX_REPLY_SIZE)
-			reply->abort();
-	});
-	QObject::connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received, qint64 total) {
-		if(received > MAX_REPLY_SIZE || total > MAX_REPLY_SIZE)
-			reply->abort();
-	});
-	return reply;
+	return Common::limitedGet(net, req, MAX_REPLY_SIZE);
 }
 
 void Configuration::Private::setData(const QByteArray &_data, const QByteArray &_signature)
