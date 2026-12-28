@@ -16,6 +16,8 @@
 #include <QtCore/QTimer>
 #include <QtNetwork/QLocalServer>
 #include <QtNetwork/QLocalSocket>
+#include <QtNetwork/QNetworkAccessManager>
+#include <QtNetwork/QNetworkReply>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -274,4 +276,23 @@ bool Common::startLocalServer(QObject *parent, std::function<void (const QString
 	}
 #endif
 	return false;
+}
+
+QNetworkReply *Common::limitedGet(QNetworkAccessManager *manager, const QNetworkRequest &request, qint64 maxSize)
+{
+	// No read buffer limit: a reply without Content-Length would stall at the limit
+	QNetworkReply *reply = manager->get(request);
+	QObject::connect(reply, &QNetworkReply::metaDataChanged, reply, [reply, maxSize] {
+		if(reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() > maxSize)
+			reply->abort();
+	});
+	QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, maxSize] {
+		if(reply->bytesAvailable() > maxSize)
+			reply->abort();
+	});
+	QObject::connect(reply, &QNetworkReply::downloadProgress, reply, [reply, maxSize](qint64 received, qint64 total) {
+		if(received > maxSize || total > maxSize)
+			reply->abort();
+	});
+	return reply;
 }
