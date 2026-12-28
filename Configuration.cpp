@@ -11,9 +11,9 @@
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QSaveFile>
 #include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
-#include <QtCore/QTimer>
 #include <QtCore/QVersionNumber>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
@@ -56,6 +56,9 @@ public:
 	QNetworkReply *limitedGet(const QNetworkRequest &req);
 	void setData(const QByteArray &data, const QByteArray &signature);
 	bool validate(const QByteArray &data, const QByteArray &signature) const;
+#ifdef LAST_CHECK_DAYS
+	void markChecked();
+#endif
 
 #ifndef NO_CACHE
 	QString cache = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/";
@@ -71,7 +74,7 @@ public:
 #endif
 };
 
-void Configuration::Private::initCache(bool clear)
+void Configuration::Private::initCache([[maybe_unused]] bool clear)
 {
 #ifndef NO_CACHE
 	auto readAll = [clear, this](const QUrl &url, const QString &copy) -> QByteArray {
@@ -81,7 +84,7 @@ void Configuration::Private::initCache(bool clear)
 		if(!f.exists())
 		{
 			QFile::copy(copy, f.fileName());
-			f.setPermissions(QFile::Permissions(0x6444));
+			f.setPermissions(QFile::ReadOwner|QFile::WriteOwner|QFile::ReadUser|QFile::ReadGroup|QFile::ReadOther);
 		}
 		return f.open(QFile::ReadOnly) ? f.readAll() : QByteArray();
 	};
@@ -134,6 +137,15 @@ void Configuration::Private::setData(const QByteArray &_data, const QByteArray &
 	}
 }
 
+#ifdef LAST_CHECK_DAYS
+// Only a successful check counts, so a failed one is retried on the next start
+void Configuration::Private::markChecked()
+{
+	s.setValue(QStringLiteral("LastCheck"), QDate::currentDate().toString(QStringLiteral("yyyyMMdd")));
+	s.setValue(QStringLiteral("LastVersion"), QCoreApplication::applicationVersion());
+}
+#endif
+
 bool Configuration::Private::validate(const QByteArray &data, const QByteArray &signature) const
 {
 	if(!publicKey || data.isEmpty())
@@ -184,13 +196,14 @@ Configuration::Configuration(QObject *parent)
 			Q_EMIT finished(false, reply->errorString());
 			return;
 		}
-		if(reply->url() == d->eccurl)
+		// Match the requested URL: after a redirect url() is the final address
+		if(reply->request().url() == d->eccurl)
 		{
 			QByteArray signature = reply->readAll();
 			if(d->validate(d->data, signature))
 			{
 #ifdef LAST_CHECK_DAYS
-				d->s.setValue(QStringLiteral("LastCheck"), QDate::currentDate().toString(QStringLiteral("yyyyMMdd")));
+				d->markChecked();
 #endif
 				Q_EMIT finished(false, {});
 				return;
@@ -199,7 +212,7 @@ Configuration::Configuration(QObject *parent)
 			d->req.setUrl(d->url);
 			d->limitedGet(d->req)->setProperty("signature", signature);
 		}
-		else if(reply->url() == d->url)
+		else if(reply->request().url() == d->url)
 		{
 			QByteArray data = reply->readAll();
 			QByteArray signature = reply->property("signature").toByteArray();
@@ -223,14 +236,15 @@ Configuration::Configuration(QObject *parent)
 			d->setData(data, signature);
 #ifndef NO_CACHE
 			auto writeAll = [this](const QString &fileName, const QByteArray &data) {
-				if(QFile f(d->cache + fileName); f.open(QFile::WriteOnly|QFile::Truncate))
-					f.write(data);
+				QSaveFile f(d->cache + fileName);
+				if(!f.open(QFile::WriteOnly) || f.write(data) != data.size() || !f.commit())
+					qWarning() << "Failed to write" << f.fileName() << f.errorString();
 			};
 			writeAll(d->url.fileName(), d->data);
 			writeAll(d->eccurl.fileName(), d->signature);
 #endif
 #ifdef LAST_CHECK_DAYS
-			d->s.setValue(QStringLiteral("LastCheck"), QDate::currentDate().toString(QStringLiteral("yyyyMMdd")));
+			d->markChecked();
 #endif
 			Q_EMIT finished(true, {});
 		}
@@ -270,15 +284,10 @@ Configuration::Configuration(QObject *parent)
 		update(true);
 	}
 #ifdef LAST_CHECK_DAYS
-	// Clean computer
+	// Clean computer, scheduled update or DigiDoc4 updated
 	else if(QDate lastCheck = QDate::fromString(d->s.value(QStringLiteral("LastCheck")).toString(), QStringLiteral("yyyyMMdd"));
-		lastCheck.isNull()) {
-		d->s.setValue(QStringLiteral("LastCheck"), QDate::currentDate().toString(QStringLiteral("yyyyMMdd")));
-		update();
-	}
-	// Scheduled update or DigiDoc4 updated
-	else if(lastCheck < QDate::currentDate().addDays(-LAST_CHECK_DAYS) ||
-		QVersionNumber::fromString(QSettings().value(QStringLiteral("LastVersion")).toString()) <
+		lastCheck.isNull() || lastCheck < QDate::currentDate().addDays(-LAST_CHECK_DAYS) ||
+		QVersionNumber::fromString(d->s.value(QStringLiteral("LastVersion")).toString()) <
 		QVersionNumber::fromString(QCoreApplication::applicationVersion()))
 		update();
 #endif
@@ -299,7 +308,9 @@ QJsonObject Configuration::rawObject() const
 void Configuration::update(bool force)
 {
 	d->initCache(force);
-	d->req.setUrl(d->eccurl);
-	d->limitedGet(d->req);
-	QSettings().setValue(QStringLiteral("LastVersion"), QCoreApplication::applicationVersion());
+	// Qt picks the proxy in get(), so request once the application has applied its proxy settings
+	QMetaObject::invokeMethod(this, [this] {
+		d->req.setUrl(d->eccurl);
+		d->limitedGet(d->req);
+	}, Qt::QueuedConnection);
 }
