@@ -14,6 +14,7 @@
 #include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
+#include <QtCore/QTimeZone>
 #include <QtCore/QVersionNumber>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
@@ -156,7 +157,9 @@ bool Configuration::Private::validate(const QByteArray &data, const QByteArray &
 		return false;
 
 	QString date = headerValue(toObject(data), QLatin1String("DATE")).toString();
-	return QDateTime::currentDateTimeUtc() > QDateTime::fromString(date, QStringLiteral("yyyyMMddHHmmss'Z'"));
+	QDateTime notBefore = QDateTime::fromString(date, QStringLiteral("yyyyMMddHHmmss'Z'"));
+	notBefore.setTimeZone(QTimeZone::utc());
+	return notBefore.isValid() && QDateTime::currentDateTimeUtc() > notBefore;
 }
 
 
